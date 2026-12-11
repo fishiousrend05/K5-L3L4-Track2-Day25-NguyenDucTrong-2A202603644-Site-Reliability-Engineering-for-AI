@@ -52,48 +52,96 @@ def is_retryable(status: int) -> bool:
 # B2 · Circuit breaker (one instance per model)
 # --------------------------------------------------------------------------
 class CircuitBreaker:
-    """TODO: closed -> open after N consecutive failures -> half-open after
-    `reset_s` (let one probe through) -> closed on success / open on failure.
-    The starter never opens, so every request keeps hammering a dead model."""
+    """Thread-safe Closed -> Open -> Half-open breaker with a single probe."""
 
     def __init__(self, failure_threshold: int, reset_s: float):
-        self.failure_threshold = failure_threshold
-        self.reset_s = reset_s
+        self.failure_threshold = max(1, int(failure_threshold))
+        self.reset_s = max(0.0, float(reset_s))
         self.state = "closed"
+        self._failures = 0
+        self._opened_at = 0.0
+        self._lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        """Allow calls when closed; after reset, admit exactly one probe."""
+        with self._lock:
+            if self.state == "closed":
+                return True
+            if self.state == "open":
+                if time.monotonic() - self._opened_at < self.reset_s:
+                    return False
+                self.state = "half-open"
+                return True
+            # A probe is already in flight; do not admit another request.
+            return False
 
     def record(self, success: bool) -> None:
-        pass
+        """Record an allowed call and transition the breaker if necessary."""
+        with self._lock:
+            if self.state == "open":
+                # Ignore results from calls admitted before the breaker opened.
+                return
+            if self.state == "half-open":
+                if success:
+                    self.state = "closed"
+                    self._failures = 0
+                    self._opened_at = 0.0
+                else:
+                    self.state = "open"
+                    self._opened_at = time.monotonic()
+                return
+
+            if success:
+                self._failures = 0
+            else:
+                self._failures += 1
+                if self._failures >= self.failure_threshold:
+                    self.state = "open"
+                    self._opened_at = time.monotonic()
 
 
 # --------------------------------------------------------------------------
 # C1 · Per-tenant token bucket
 # --------------------------------------------------------------------------
 class TokenBucket:
-    """Requests-per-second limit for one tenant. The starter allows everything.
-    TODO: refill `rate_per_s` tokens per second up to `burst`; take one per
-    request; must be thread-safe (the gateway is multi-threaded)."""
+    """Thread-safe in-memory token bucket; one instance per tenant."""
 
     def __init__(self, rate_per_s: float, burst: int):
-        self.rate_per_s = rate_per_s
-        self.burst = burst
+        self.rate_per_s = max(0.0, float(rate_per_s))
+        self.burst = max(0.0, float(burst))
+        self.tokens = self.burst
+        self._updated_at = time.monotonic()
         self.lock = threading.Lock()
 
     def allow(self) -> bool:
-        return True
+        """Refill from monotonic elapsed time and atomically consume one token."""
+        with self.lock:
+            current = time.monotonic()
+            elapsed = max(0.0, current - self._updated_at)
+            self.tokens = min(self.burst, self.tokens + elapsed * self.rate_per_s)
+            self._updated_at = current
+            if self.tokens < 1.0:
+                return False
+            self.tokens -= 1.0
+            return True
 
 
 # --------------------------------------------------------------------------
 # C2 · Admission control / load shedding
 # --------------------------------------------------------------------------
 def should_shed(inflight: int, recent_p95_ttft_ms: float | None) -> bool:
-    """Called before a request is admitted. Return True to answer 503 now
-    (fast failure) instead of queueing a request that will miss the SLO anyway.
-    `inflight` = requests currently inside the gateway; `recent_p95_ttft_ms` =
-    p95 TTFT of the last ~50 completed requests (None until enough data).
-    TODO: shed on CONFIG["max_inflight"] and/or on latency."""
+    """Reject before admission at the concurrency cap or near the TTFT SLO.
+
+    650ms leaves 150ms of headroom below the 800ms SLO for provider and
+    scheduling variability. None means there is not enough latency history.
+    """
+    if int(inflight) >= int(CONFIG["max_inflight"]):
+        return True
+    if recent_p95_ttft_ms is not None:
+        try:
+            return float(recent_p95_ttft_ms) >= 650.0
+        except (TypeError, ValueError, OverflowError):
+            return False
     return False
 
 
